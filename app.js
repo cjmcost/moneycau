@@ -2564,6 +2564,12 @@ function route() {
   const [, name, arg] = (location.hash || "#/contas").split("/");
   window.scrollTo(0, 0);
   switch (name) {
+    // Atalho do iPhone (#/novo): abre direto o Novo lançamento sobre a tela de Contas.
+    // O endereço volta para #/contas para não reabrir o lançamento numa próxima abertura.
+    case "novo":
+      history.replaceState(null, "", "#/contas");
+      viewAccounts();
+      return openEntry({});
     case "conta": return viewAccount(arg);
     case "agendados": return viewScheduled();
     case "operacoes":
