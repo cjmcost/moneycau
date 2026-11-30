@@ -1843,6 +1843,8 @@ function openEntry(init = {}) {
     reverse: !!init.reverse, // receita negativa ou despesa positiva
     toCents: init.toCents || 0,
     account: init.account || validAccount(store("mc.last." + kind)) || validAccount(store("mc.last.expense")) || defaultAccount(),
+    // conta escolhida (vinda da tela da conta ou trocada à mão): não muda ao trocar o tipo
+    accountFixed: !!init.account,
     toAccount: init.toAccount || store("mc.last.transfer.to") || null,
     payee: init.payee || "",
     category: init.category || null,
@@ -1980,7 +1982,7 @@ function splitsFrom(rows, totalCents) {
 function readEntryFields() {
   const v = (id) => document.getElementById(id)?.value;
   if (!entry) return;
-  if (v("account")) entry.account = v("account");
+  if (v("account") && v("account") !== entry.account) { entry.account = v("account"); entry.accountFixed = true; }
   if (v("toAccount") !== undefined) entry.toAccount = v("toAccount") || null;
   if (v("payee") !== undefined) entry.payee = v("payee");
   if (v("date")) entry.date = v("date");
@@ -2299,7 +2301,7 @@ document.addEventListener("click", async (ev) => {
     case "kind":
       readEntryFields();
       entry.kind = el.dataset.kind;
-      if (!entry.id && !entry.schedId) entry.account = store("mc.last." + entry.kind) || entry.account;
+      if (!entry.id && !entry.schedId && !entry.accountFixed) entry.account = validAccount(store("mc.last." + entry.kind)) || entry.account;
       if (entry.category && state.catById.get(entry.category)?.kind !== entry.kind) entry.category = null;
       entry.splits?.forEach((x) => { if (x.category && state.catById.get(x.category)?.kind !== entry.kind) x.category = null; });
       return drawEntry();
@@ -2485,6 +2487,15 @@ document.addEventListener("change", (ev) => {
   if (ev.target.id === "rep-period" && rep) { readReportFields(); drawReportEditor(); }
   if (ev.target.id === "rep-measure" && rep) { readReportFields(); drawReportEditor(); }
 });
+
+// Campos de valor funcionam como calculadora: o dígito entra sempre no fim (1 → 0,01 → 0,10 → 1,00).
+// Sem isso, tocar no meio de "0,00" põe o cursor entre os zeros e o 1 vira 10,00.
+const isAmountInput = (t) => t?.matches?.("#amount, #toAmount, .split-amount, #occ-amount, #check-amount");
+const caretToEnd = (t) => { const n = t.value.length; try { t.setSelectionRange(n, n); } catch {} };
+["focusin", "click", "keyup"].forEach((type) => document.addEventListener(type, (ev) => {
+  if (!isAmountInput(ev.target)) return;
+  setTimeout(() => { if (document.activeElement === ev.target) caretToEnd(ev.target); }, 0);
+}));
 
 document.addEventListener("input", (ev) => {
   const t = ev.target;
