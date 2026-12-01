@@ -127,9 +127,10 @@ const CACHE_KEY = "mc.cache";
 
 async function loadAll() {
   try {
-    const [accounts, balances, categories, payees, tags, descriptions] = await Promise.all([
+    const [accounts, balances, cardDue, categories, payees, tags, descriptions] = await Promise.all([
       must(sb.from("accounts").select("*").order("display_order")),
       must(sb.from("account_balances").select("*")),
+      must(sb.rpc("card_due_balances")),
       must(sb.from("categories").select("id,parent_id,name,kind,display_order").order("display_order")),
       fetchAll(() => sb.from("payee_usage").select("id,name,default_category_id,uses,last_used")
         .order("uses", { ascending: false }).order("id")),
@@ -138,7 +139,7 @@ async function loadAll() {
         .order("uses", { ascending: false }).order("description")),
     ]);
     await loadScheduled();
-    const data = { accounts, balances, categories, payees, tags, descriptions,
+    const data = { accounts, balances, cardDue, categories, payees, tags, descriptions,
       scheduled: state.scheduled, exceptions: [...state.exceptions.values()] };
     applyData(data);
     store(CACHE_KEY, JSON.stringify(data));
@@ -158,6 +159,7 @@ function applyData(d) {
   state.accounts = d.accounts;
   state.accById = new Map(d.accounts.map((a) => [a.id, a]));
   state.balances = new Map(d.balances.map((b) => [b.account_id, b]));
+  state.cardDue = new Map((d.cardDue || []).map((c) => [c.account_id, c]));
   state.categories = d.categories;
   state.catById = new Map(d.categories.map((c) => [c.id, c]));
   state.payees = d.payees;
@@ -190,8 +192,10 @@ function nextOcc(s) {
 }
 
 async function refreshBalances() {
-  const balances = await must(sb.from("account_balances").select("*"));
+  const [balances, cardDue] = await Promise.all([
+    must(sb.from("account_balances").select("*")), must(sb.rpc("card_due_balances"))]);
   state.balances = new Map(balances.map((b) => [b.account_id, b]));
+  state.cardDue = new Map(cardDue.map((c) => [c.account_id, c]));
 }
 
 const dueCount = () => state.scheduled.filter((s) => nextOcc(s).date <= today()).length;
@@ -234,9 +238,13 @@ function accountRow(a) {
   const cur = Number(b.current_balance || 0);
   const proj = Number(b.projected_balance || 0);
   const diff = Math.abs(proj - cur) >= 0.01;
+  // cartão: lançado + agendado até o próximo vencimento (card_due_balances), no lugar do Previsto
+  const due = a.type === "credit_card" && state.cardDue?.get(a.id);
+  const meta = due ? `Até ${due.due_date.slice(8, 10)}/${due.due_date.slice(5, 7)}: ${money(Number(due.balance), a.currency)}`
+    : diff ? `Previsto ${money(proj, a.currency)}` : "";
   return `<button class="row" data-go="#/conta/${a.id}">
     <div class="main"><div class="title">${esc(a.name)}</div>
-      ${diff ? `<div class="meta">Previsto ${money(proj, a.currency)}</div>` : ""}</div>
+      ${meta ? `<div class="meta">${meta}</div>` : ""}</div>
     <div class="amount ${signClass(cur)}">${money(cur, a.currency)}</div>
   </button>`;
 }
@@ -2488,38 +2496,49 @@ document.addEventListener("change", (ev) => {
   if (ev.target.id === "rep-measure" && rep) { readReportFields(); drawReportEditor(); }
 });
 
-// Campos de valor funcionam como calculadora: o dígito entra sempre no fim (1 → 0,01 → 0,10 → 1,00).
+// Campos de valor funcionam como calculadora quando estão zerados: o dígito entra no fim (1 → 0,01 → 0,10 → 1,00).
 // Sem isso, tocar no meio de "0,00" põe o cursor entre os zeros e o 1 vira 10,00.
+// Com valor preenchido, o cursor fica onde a pessoa tocou, para dar para corrigir um dígito no meio.
 const isAmountInput = (t) => t?.matches?.("#amount, #toAmount, .split-amount, #occ-amount, #check-amount");
 const caretToEnd = (t) => { const n = t.value.length; try { t.setSelectionRange(n, n); } catch {} };
-["focusin", "click", "keyup"].forEach((type) => document.addEventListener(type, (ev) => {
+const isZeroAmount = (t) => !/[1-9]/.test(t.value);
+["focusin", "click"].forEach((type) => document.addEventListener(type, (ev) => {
   if (!isAmountInput(ev.target)) return;
-  setTimeout(() => { if (document.activeElement === ev.target) caretToEnd(ev.target); }, 0);
+  setTimeout(() => { if (document.activeElement === ev.target && isZeroAmount(ev.target)) caretToEnd(ev.target); }, 0);
 }));
+// Reescreve o valor formatado sem jogar o cursor para o fim: mantém a mesma quantidade de dígitos à direita dele.
+function setAmountKeepCaret(t, text) {
+  let right = 0;
+  try { right = t.value.slice(t.selectionEnd ?? t.value.length).replace(/\D/g, "").length; } catch {}
+  t.value = text;
+  let pos = text.length;
+  for (let seen = 0; pos > 0 && seen < right; pos--) if (/\d/.test(text[pos - 1])) seen++;
+  try { t.setSelectionRange(pos, pos); } catch {}
+}
 
 document.addEventListener("input", (ev) => {
   const t = ev.target;
   if (t.id === "check-amount" && chk) {
     chk.cents = Math.min(Number(t.value.replace(/\D/g, "") || 0), 99999999999);
-    t.value = chk.cents ? centsToText(chk.cents) : "";
+    setAmountKeepCaret(t, chk.cents ? centsToText(chk.cents) : "");
     document.getElementById("check-result").innerHTML = checkResult();
     return;
   }
   if (t.id === "occ-amount" && occ) {
     occ.cents = Math.min(Number(t.value.replace(/\D/g, "") || 0), 99999999999);
-    t.value = centsToText(occ.cents);
+    setAmountKeepCaret(t, centsToText(occ.cents));
     return;
   }
   if (!entry) return;
   if (t.id === "amount" || t.id === "toAmount") {
     const cents = Math.min(Number(t.value.replace(/\D/g, "") || 0), 99999999999);
     entry[t.id === "amount" ? "cents" : "toCents"] = cents;
-    t.value = t.id === "amount" ? amountText(entry) : centsToText(cents);
+    setAmountKeepCaret(t, t.id === "amount" ? amountText(entry) : centsToText(cents));
     if (entry.splits && t.id === "amount") document.getElementById("split-sum").innerHTML = splitSumText(entry);
   } else if (t.classList.contains("split-amount")) {
     const cents = Math.min(Number(t.value.replace(/\D/g, "") || 0), 99999999999);
     entry.splits[Number(t.dataset.i)].cents = cents;
-    t.value = centsToText(cents);
+    setAmountKeepCaret(t, centsToText(cents));
     document.getElementById("split-sum").innerHTML = splitSumText(entry);
   } else if (t.id === "payee") {
     entry.payee = t.value;
