@@ -177,6 +177,43 @@ async function loadScheduled() {
   ]);
   state.scheduled = scheduled;
   state.exceptions = new Map(exceptions.map((e) => [e.scheduled_id + "|" + e.occurrence_date, e]));
+  schedLoadedAt = Date.now();
+  // a cópia do aparelho acompanha, para o app sem internet não voltar à lista antiga
+  try {
+    const d = JSON.parse(store(CACHE_KEY));
+    if (d) { d.scheduled = scheduled; d.exceptions = exceptions; store(CACHE_KEY, JSON.stringify(d)); }
+  } catch {}
+}
+
+// Agendados criados ou mudados fora deste aparelho (em outro aparelho ou direto no banco) só
+// apareciam depois de reabrir o app: a previsão e o calendário pegam as datas ao vivo, mas
+// ignoram as de agendados que não estão em state.scheduled. Por isso a lista é recarregada ao
+// voltar ao app, ao abrir as telas que dependem dela (no máximo uma vez por minuto) e sempre que
+// as ocorrências trazem um agendado desconhecido.
+let schedLoadedAt = 0;
+const SCHED_MAX_AGE = 60 * 1000;
+
+function schedSig() {
+  const sch = [...state.scheduled].sort((a, b) => (a.id < b.id ? -1 : 1))
+    .map((s) => [s.id, s.amount, s.next_date, s.end_date, s.description, s.account_id, s.recipient_account_id, s.payee_id]);
+  const ex = [...state.exceptions.entries()].sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([k, e]) => [k, e.new_date, e.amount, e.skip]);
+  return JSON.stringify([sch, ex]);
+}
+
+// Recarrega se a lista tem mais de um minuto (ou sempre, com force). Devolve true se mudou.
+async function freshScheduled(force = false) {
+  if (state.offline || !state.session) return false;
+  if (!force && Date.now() - schedLoadedAt < SCHED_MAX_AGE) return false;
+  const before = schedSig();
+  try { await loadScheduled(); } catch { return false; }
+  return schedSig() !== before;
+}
+
+// Ocorrências de um agendado que a lista do aparelho não conhece: recarrega antes de usar.
+async function knowScheduled(occs) {
+  const known = new Set(state.scheduled.map((s) => s.id));
+  if (occs.some((o) => !known.has(o.scheduled_id))) await freshScheduled(true);
 }
 
 function setTags(tags) {
@@ -412,6 +449,7 @@ async function viewAllOps() {
 }
 
 async function searchAllOps(q) {
+  await freshScheduled();
   const t0 = today();
   const cap = (() => { const d = new Date(); return monthEnd(`${d.getFullYear() + 5}-${pad(d.getMonth() + 1)}-01`); })();
   const endless = (() => { const d = new Date(); const m = new Date(d.getFullYear(), d.getMonth() + ALL_OPS_HORIZON, 1);
@@ -518,6 +556,7 @@ function viewScheduled() {
     ${searchBox("Buscar agendados", state.schedQuery)}<div id="sched-list"></div>`, "agendados");
   drawScheduled();
   onSearch((v) => { state.schedQuery = v; drawScheduled(); });
+  freshScheduled().then((changed) => { if (changed && location.hash.startsWith("#/agendados")) drawScheduled(); });
 }
 
 function drawScheduled() {
@@ -571,6 +610,7 @@ async function drawCalendar() {
   const gridTo = addDays(gridFrom, 41);
   const token = ++calToken;
   const occs = await fetchAll(() => sb.rpc("scheduled_occurrences", { p_from: gridFrom, p_to: gridTo }));
+  await knowScheduled(occs);
   if (token !== calToken || !document.getElementById("sched-list")) return;
   const schedById = new Map(state.scheduled.map((s) => [s.id, s]));
   const q = state.schedQuery;
@@ -1335,6 +1375,7 @@ async function viewForecast(r) {
       .order("date").order("created_at").order("id")),
     fetchAll(() => sb.rpc("scheduled_occurrences", { p_from: "2000-01-01", p_to: to })),
   ]);
+  await knowScheduled(occs);
   const items = [];
   for (const t of txs) {
     txCache.set(t.id, t);
@@ -1578,6 +1619,7 @@ async function viewCards(r) {
     fetchAll(() => sb.rpc("scheduled_occurrences", { p_from: from, p_to: to })),
     must(sb.from("bank_checks").select("*").eq("kind", "invoice").in("account_id", accs).gte("ref_date", from).lte("ref_date", to)),
   ]);
+  await knowScheduled(occs);
   const checkOf = new Map(checks.map((c) => [`${c.account_id}|${c.ref_date.slice(0, 7)}`, c]));
   const months = [], byKey = new Map();
   for (const d = parseDate(from); monthKey(d) <= to.slice(0, 7); d.setMonth(d.getMonth() + 1)) {
@@ -2710,7 +2752,10 @@ document.addEventListener("visibilitychange", () => {
   if (unlocked && state.session && !recovering && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER) {
     unlocked = false;
     viewLock();
+    return;
   }
+  // de volta ao app: agendados mudados em outro lugar entram sem precisar reabrir
+  freshScheduled().then((changed) => { if (changed && unlocked && !entry) route(); });
 });
 
 // Login --------------------------------------------------------------------------
